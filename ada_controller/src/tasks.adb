@@ -16,7 +16,11 @@ package body Tasks is
       UpReleased,
       DownReleased,
       LeftReleased,
-      RightReleased);
+      RightReleased,
+      LineDetected,   -- LS2 went from white to black
+      LineLost);      -- LS2 went from black back to white
+
+   type Direction is (None, Forward, Backward);
 
    protected Event is
       entry Wait (id : out EventID);
@@ -50,6 +54,8 @@ package body Tasks is
       DownState    : Boolean := False;
       LeftState    : Boolean := False;
       RightState   : Boolean := False;
+      OnLine       : Boolean := False;
+      Light        : Integer;
    begin
       loop
          if button_pressed (UpButton) /= UpState then
@@ -88,6 +94,16 @@ package body Tasks is
             end if;
          end if;
 
+         Light := read_light_sensor (LS2);
+         if Light /= 0 and then (Light < Line_Threshold) /= OnLine then
+            OnLine := not OnLine;
+            if OnLine then
+               Event.Signal (LineDetected);
+            else
+               Event.Signal (LineLost);
+            end if;
+         end if;
+
          Next_Release := Next_Release + Period;
          delay until Next_Release;
 
@@ -98,50 +114,82 @@ package body Tasks is
    task MotorControlTask is
       pragma Priority (System.Priority'Last - 4);
    end MotorControlTask;
+
    task body MotorControlTask is
-      Next_Release    : Time := Clock;
-      Period          : constant Time_Span := Milliseconds (1);
-      EventTriggered  : EventID;
-      LeftMotorSpeed  : MotorSpeed := 0;
-      RightMotorSpeed : MotorSpeed := 0;
-      -- Introduce Increment/Delta variable that is modified and then added to running motor speed;
+      Received  : EventID;
+      Base      : constant MotorSpeed := 500;   -- straight driving speed
+      Spin      : constant MotorSpeed := 300;   -- turning-in-place speed
+      Up, Down, Left, Right : Boolean := False;
+      On_Line   : Boolean   := False;
+      Blocked   : Direction := None;
+      Last_Move : Direction := None;
+      Drive     : Direction;
+      L, R      : MotorSpeed;
    begin
       loop
-         Event.Wait (EventTriggered);
+         Event.Wait (Received);
 
-         case EventTriggered is
-            when UpPressed                 =>
-               LeftMotorSpeed := 500;
-               RightMotorSpeed := 500;
+         case Received is
+            when UpPressed     => Up    := True;
+            when UpReleased    => Up    := False;
+            when DownPressed   => Down  := True;
+            when DownReleased  => Down  := False;
+            when LeftPressed   => Left  := True;
+            when LeftReleased  => Left  := False;
+            when RightPressed  => Right := True;
+            when RightReleased => Right := False;
+            when LineDetected  =>
 
-            when DownPressed               =>
-               LeftMotorSpeed := -500;
-               RightMotorSpeed := -500;
-
-            when LeftPressed               =>
-               LeftMotorSpeed := 0;
-               RightMotorSpeed := 500;
-
-            when RightPressed              =>
-               LeftMotorSpeed := 500;
-               RightMotorSpeed := 0;
-
-            when UpReleased | DownReleased =>
-               LeftMotorSpeed := 0;
-               RightMotorSpeed := 0;
-
-            when LeftReleased              =>
-               RightMotorSpeed := 0;
-
-            when RightReleased             =>
-               LeftMotorSpeed := 0;
+               On_Line := True;
+               if Last_Move = Backward then
+                  Blocked := Backward;
+               else
+                  Blocked := Forward;
+               end if;
+            when LineLost      =>
+               On_Line := False;
+               Blocked := None;
          end case;
 
-         set_motor_speed (LeftMotor, LeftMotorSpeed);
-         set_motor_speed (RightMotor, RightMotorSpeed);
+         if Up and not Down then
+            Drive := Forward;
+         elsif Down and not Up then
+            Drive := Backward;
+         else
+            Drive := None;
+         end if;
 
-         Next_Release := Next_Release + Period;
-         delay until Next_Release;
+         L := 0;
+         R := 0;
+         if Drive /= None and Drive /= Blocked then
+            if Drive = Forward then
+               L := Base;  R := Base;
+            else
+               L := -Base; R := -Base;
+            end if;
+            if Left and not Right then
+               L := L / 2;
+            elsif Right and not Left then
+               R := R / 2;
+            end if;
+            Last_Move := Drive;
+         elsif Drive = None then
+            --  Turning in place is allowed even on the line: the robot's centre
+            --  does not move, so it cannot cross the line by turning.
+            if Left and not Right then
+               L := -Spin; R := Spin;  Last_Move := Forward;
+            elsif Right and not Left then
+               L := Spin;  R := -Spin; Last_Move := Forward;
+            end if;
+         end if;
+
+         set_motor_speed (LeftMotor, L);
+         set_motor_speed (RightMotor, R);
+
+         Put_Line (EventID'Image (Received) &
+                   "  on_line=" & Boolean'Image (On_Line) &
+                   "  blocked=" & Direction'Image (Blocked) &
+                   "  L=" & Integer'Image (L) & "  R=" & Integer'Image (R));
 
          exit when simulation_stopped;
       end loop;

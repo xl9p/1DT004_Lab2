@@ -4,3 +4,6 @@ alire/
 config/
 build
 e-puck/controllers/e-puck_line/e-puck_line
+*.ali
+*.o
+
