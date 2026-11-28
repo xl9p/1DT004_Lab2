@@ -31,7 +31,6 @@
 
 #define SOCKET_PORT 10020
 #define NB_IR_SENSOR 8
-#define TIMESTEP 1
 
 // Global defines
 #define TRUE 1
@@ -55,10 +54,9 @@
 #define PS_LEFT_90 5
 #define PS_LEFT_45 6
 #define PS_LEFT_00 7
-WbDeviceTag ps[NB_DIST_SENS]; /* proximity sensors */
+WbDeviceTag ps[NB_DIST_SENS];
 int ps_value[NB_DIST_SENS] = {0, 0, 0, 0, 0, 0, 0, 0};
 const int PS_OFFSET_SIMULATION[NB_DIST_SENS] = {300, 300, 300, 300, 300, 300, 300, 300};
-// *** TO BE ADAPTED TO YOUR ROBOT ***
 const int PS_OFFSET_REALITY[NB_DIST_SENS] = {480, 170, 320, 500, 600, 680, 210, 640};
 
 // 3 IR ground color sensors
@@ -67,7 +65,7 @@ const int PS_OFFSET_REALITY[NB_DIST_SENS] = {480, 170, 320, 500, 600, 680, 210, 
 #define GS_LEFT 0
 #define GS_CENTER 1
 #define GS_RIGHT 2
-WbDeviceTag gs[NB_GROUND_SENS]; /* ground sensors */
+WbDeviceTag gs[NB_GROUND_SENS];
 unsigned short gs_value[NB_GROUND_SENS] = {0, 0, 0};
 
 // Motors
@@ -80,7 +78,7 @@ WbDeviceTag led[NB_LEDS];
 /* Debugging */
 #include <stdarg.h>
 // comment out the following line to disable dprintf
-//#define DEBUG_PRINT
+#define DEBUG_PRINT
 void debugPrintf(const char *format, ...){
   #ifdef DEBUG_PRINT
   va_list args;
@@ -171,91 +169,70 @@ static int create_socket_server(int port) {
   return accept_client(sfd);
 }
 
-/* Code that communicates with Ada side */
-// Defines (currently not checked)
-#define ADA_TX_LENGTH 44
-#define ADA_RX_LENGTH 44
-#define ADA_TX_HEADER 43
-#define ADA_RX_HEADER 42
-
-// Message structure
-typedef struct package {
-  uint32_t sim_time;   // only used in tx packages
-  uint8_t sim_stopped; // only used in tx packages
-  uint8_t up_button_pressed;
-  uint8_t down_button_pressed;
-  uint8_t left_button_pressed;
-  uint8_t right_button_pressed;
-  int32_t data[8];
-}package;
-
-// byte pack/unpack (little_endian)
-inline int32_t pack_le(char c0, char c1, char c2, char c3) {
-    return (((uint8_t)c3) << 24) | ((uint8_t)c2 << 16) |
-    ((uint8_t)c1 << 8) | (uint8_t)c0;
-}
-
-void unpack_int_le(int32_t data, char* c) {
-    c[3] = data >> 24;
-    c[2] = (data >> 16) & 0xff;
-    c[1] = (data >> 8) & 0xff;
-    c[0] = data & 0xff;
-}
-
-void unpack_uint_le(uint32_t data, char* c) {
-    c[3] = data >> 24;
-    c[2] = (data >> 16) & 0xff;
-    c[1] = (data >> 8) & 0xff;
-    c[0] = data & 0xff;
-}
-
-// parses the buffer received from Ada (into the package)
-// currently header & length are not checked, but possibly
-// can be used to align messages if communication is shaky.
-void parse_rcv_bufffer(char* in, package* out) {
-  // byte #   name
-  //   1      length
-  //   2      header
-  //   3-4    unused_1_2
-  //   5-8    unused 3-6
-  //   9-12   sim_time
-  //   13-16  data1
-  //   ...
-  //   41-44  data8
-  int offset = 8; // sim_time
-  out->sim_time = pack_le(in[offset], in[offset+1], in[offset+2], in[offset+3]);
-  offset = 12; // data1
-  for (int i = 0; i < 8; ++i){
-    out->data[i] = pack_le(in[offset], in[offset+1], in[offset+2], in[offset+3]);
-    offset += 4;
+int recv_exact(int sock, void *buf, size_t len) {
+  size_t total = 0;
+  char *ptr = (char *)buf;
+ 
+  while (total < len) {
+    int n = recv(sock, ptr + total, (int)(len - total), 0);
+    if (n <= 0) {
+        return -1;
+    }
+    total += (size_t)n;
   }
+  return 0;
 }
 
-// prepares the buffer to be sent to Ada (from the package)
-void prep_tx_buffer(package* in, char* out) {
-  // byte #   name
-  //   1      length
-  //   2      header
-  //   3      sim_stopped
-  //   4      unused
-  //   5-8    up/down/left/right button presses
-  //   9-12   sim_time
-  //   13-16  data1
-  //   ...
-  //   41-44  data8
-  out[0] = ADA_TX_LENGTH; // tx length
-  out[1] = ADA_TX_HEADER; // tx header
-  out[2] = in->sim_stopped;
-  out[3] = 0;             // unused
-  out[4] = in->up_button_pressed;
-  out[5] = in->down_button_pressed;
-  out[6] = in->left_button_pressed;
-  out[7] = in->right_button_pressed;
+#define STATUS_SIM_STOPPED  1u << 0 // Bit 0 (0x01)
+#define STATUS_BTN_UP       1u << 1 // Bit 1 (0x02)
+#define STATUS_BTN_DOWN     1u << 2 // Bit 2 (0x04)
+#define STATUS_BTN_LEFT     1u << 3 // Bit 3 (0x08)
+#define STATUS_BTN_RIGHT    1u << 4 // Bit 4 (0x10)
 
-  unpack_uint_le(in->sim_time, &out[8]);
-  for (int i = 0; i < 8; ++i){
-    unpack_int_le(in->data[i], &out[12+i*4]);
-  }
+// Unalligned, should be fine unless we want to interact with addresses of unalligned members
+#pragma pack(push, 1)
+typedef struct tx_packet {
+  uint32_t sim_time;
+  uint8_t sim_status;
+  int32_t data[11];
+} tx_packet;
+#pragma pack(pop)
+static_assert(sizeof(tx_packet) == 49, "tx_packet must be 49 bytes");
+
+#pragma pack(push, 1)
+typedef struct rx_packet {
+  int16_t left_motor_speed;
+  int16_t right_motor_speed;
+} rx_packet;
+#pragma pack(pop)
+
+
+void parse_recv_packet(const uint8_t *raw, rx_packet *out) {
+    debugPrintf("Raw bytes: %02X %02X %02X %02X\n", raw[0], raw[1], raw[2], raw[3]);
+    memcpy(out, raw, sizeof(*out));
+}
+
+void log_tx_packet(const tx_packet *packet) {
+    debugPrintf(
+        "Sim time: %u\n"
+        "Sim status: 0x%02X [stop=%u up=%u down=%u left=%u right=%u]\n"
+        "GS: %d %d %d; "
+        "PS: %d %d %d %d %d %d %d %d\n",
+        packet->sim_time,
+        packet->sim_status,
+        (packet->sim_status >> 0) & 1u,
+        (packet->sim_status >> 1) & 1u,
+        (packet->sim_status >> 2) & 1u,
+        (packet->sim_status >> 3) & 1u,
+        (packet->sim_status >> 4) & 1u,
+        packet->data[0], packet->data[1], packet->data[2],
+        packet->data[3], packet->data[4], packet->data[5], packet->data[6],
+        packet->data[7], packet->data[8], packet->data[9], packet->data[10]
+    );
+}
+
+void log_rx_packet(const rx_packet *packet) {
+  debugPrintf("Speed values: left=%d right=%d\n", packet->left_motor_speed, packet->right_motor_speed);
 }
 
 //------------------------------------------------------------------------------
@@ -266,142 +243,115 @@ void prep_tx_buffer(package* in, char* out) {
 ////////////////////////////////////////////
 // Simulation step function
 void run(void){
-  int ps_offset[NB_DIST_SENS] = {0, 0, 0, 0, 0, 0, 0, 0};
-  int n;
-  char buffer[256];
-  package from_ada, to_ada; //data received from / sent to Ada
-  float newLeftSpeed, newRightSpeed;
-  float motorMaxVelocity = wb_motor_get_max_velocity(left_motor);
-  int status;
-  // assuming right motor has same max velocity
+  int ps_offset[NB_DIST_SENS] = {0};
 
-  to_ada.sim_time = 0;
-  while(1) {  // Main loop
-    // blocking wait (can make last argument NULL to make it non-blocking)
-    n = recv(fd, buffer, ADA_RX_LENGTH, MSG_WAITALL);
-    if (n < 0) {
+  rx_packet from_ada = {};
+  tx_packet to_ada = {};
+  
+  uint8_t rx_buf[4] = {0};
+
+  // assuming right motor has same max velocity
+  float motorMaxVelocity = wb_motor_get_max_velocity(left_motor);
+  float newLeftSpeed, newRightSpeed;
+  
+  int status;
+
+  to_ada.sim_time = 0u;
+  while(1) {    
+    if (recv_exact(fd, &rx_buf, sizeof(rx_buf)) == -1) { 
       debugPrintf("error reading from socket\n");
       return;
     }
-
-    debugPrintf("Received %d bytes:\n", n);
-    for(int i = 0; i < n; ++i){
-      debugPrintf("%d ", buffer[i]);
-    }
-    debugPrintf("\nReceived data:\n");
-    parse_rcv_bufffer(buffer, &from_ada);
-
-    for(int i = 0; i < 8; ++i) {
-      debugPrintf("%d ", from_ada.data[i]);
-    }
-
+    
+    debugPrintf("Received:\n");
+    parse_recv_packet(rx_buf, &from_ada);
+    log_rx_packet(&from_ada);
+ 
     // read sensors, update motors and step the simulator
-
     // update motor commands
     float range = 1000.0;
-    newLeftSpeed = ((float)from_ada.data[0])/range*motorMaxVelocity;
-    newRightSpeed = ((float)from_ada.data[1])/range*motorMaxVelocity;
-
-    debugPrintf("Left raw: %d", from_ada.data[0]);
-    debugPrintf("Motor max velocity: %f\n", motorMaxVelocity);
-    debugPrintf("New left motor speed: %f\n", newLeftSpeed);
-    debugPrintf("New right motor speed: %f\n", newRightSpeed);
+    newLeftSpeed = ((float)from_ada.left_motor_speed)/range*motorMaxVelocity;
+    newRightSpeed = ((float)from_ada.right_motor_speed)/range*motorMaxVelocity;
 
     wb_motor_set_velocity(left_motor, newLeftSpeed);
     wb_motor_set_velocity(right_motor, newRightSpeed);
 
+    debugPrintf("New left motor speed: %f\n", newLeftSpeed);
+    debugPrintf("New right motor speed: %f\n", newRightSpeed);
+
     // run the simulation
     status = wb_robot_step(TIME_STEP);
 
+    // gs_value holds the three (optional) ground sensors in front of e-puck
+    // we can pass 1 or more of these values to ada
+    // in the lego lab, we only used 1 sensor
+    for (int i = 0; i < NB_GROUND_SENS; ++i) {
+      gs_value[i] = wb_distance_sensor_get_value(gs[i]);
+      to_ada.data[i] = gs_value[i];
+    }
+    
     // read updated sensor values
     // this reads all distance sensors (8 of them)
-    // we can maybe initially use only one (the one
-    // int the front) to implement stopping if there is an obstacle
-    // which we can add ourselves while the simulation is running
-      for (int i = 0; i < NB_DIST_SENS; i++)
-        ps_value[i] = (((int)wb_distance_sensor_get_value(ps[i]) - ps_offset[i]) < 0) ?
-                        0 :
-                        ((int)wb_distance_sensor_get_value(ps[i]) - ps_offset[i]);
-      // gs_value holds the three (optional) ground sensors in front of e-puck
-      // we can pass 1 or more of these values to ada
-      // in the lego lab, we only used 1 sensor
-      for (int i = 0; i < NB_GROUND_SENS; i++)
-        gs_value[i] = wb_distance_sensor_get_value(gs[i]);
-
-      // send simulation time in milliseconds
-      to_ada.sim_time = (uint32_t)(wb_robot_get_time()*1000);
-
-      // send all 3 ground sensor readings
-      for(int i = 0; i < 3; ++i) {
-        to_ada.data[i] = gs_value[i];
+    for (int i = 0; i < NB_DIST_SENS; ++i) {
+      int ps_new_value = (int)wb_distance_sensor_get_value(ps[i]);
+      ps_value[i] = ((ps_new_value - ps_offset[i]) < 0) ? 0 : (ps_new_value - ps_offset[i]);
+      to_ada.data[3 + i] = ps_value[i];
+    }
+    
+    // send simulation time in milliseconds
+    to_ada.sim_time = (uint32_t)(wb_robot_get_time() * 1000u);
+    to_ada.sim_status = (status == -1) ? STATUS_SIM_STOPPED : 0u;
+    
+    int cur_key = wb_keyboard_get_key();
+    while(cur_key != -1) {
+      switch(cur_key) {
+        case WB_KEYBOARD_UP:
+          to_ada.sim_status |= STATUS_BTN_UP;
+          break;
+        case WB_KEYBOARD_DOWN:
+          to_ada.sim_status |= STATUS_BTN_DOWN;
+          break;
+        case WB_KEYBOARD_LEFT:
+          to_ada.sim_status |= STATUS_BTN_LEFT;
+          break;
+        case WB_KEYBOARD_RIGHT:
+          to_ada.sim_status |= STATUS_BTN_RIGHT;
+          break;
+        default:
+          break; // other key presses are ignored;
       }
-
-      // fill the rest with distance sensor readings
-      for(int i = 3; i < 8; ++i) {
-        to_ada.data[i] = ps_value[i-3];
-      }
-      
-      to_ada.sim_stopped = status == -1;
-      
-      to_ada.up_button_pressed = 0;
-      to_ada.down_button_pressed = 0;
-      to_ada.left_button_pressed = 0;
-      to_ada.right_button_pressed = 0;
-      
-      int cur_key = wb_keyboard_get_key();
-      while(cur_key != -1) {
-        switch(cur_key) {
-          case WB_KEYBOARD_UP:
-            to_ada.up_button_pressed = 1;
-            break;
-          case WB_KEYBOARD_DOWN:
-            to_ada.down_button_pressed = 1;
-            break;
-          case WB_KEYBOARD_LEFT:
-            to_ada.left_button_pressed = 1;
-            break;
-          case WB_KEYBOARD_RIGHT:
-            to_ada.right_button_pressed = 1;
-            break;
-          default:
-            break; // other key presses are ignored;
-        }
-        cur_key = wb_keyboard_get_key();
-      }
-            
-      prep_tx_buffer(&to_ada, buffer);
-
-      debugPrintf("tx buffer\n");
-      for(int i = 0; i < ADA_TX_LENGTH; ++i){
-        debugPrintf("%d ", buffer[i]);
-      }
-      debugPrintf("\n");
-    send(fd, buffer, ADA_TX_LENGTH, 0);
-    if(status == -1) // simulation stopped or reset
+      cur_key = wb_keyboard_get_key();
+    }
+     
+    debugPrintf("Sending:\n");
+    log_tx_packet(&to_ada);
+    
+    send(fd, (const char *)&to_ada, sizeof(to_ada), 0);
+    if(status == -1) { // simulation stopped or reset
       return;
+    }
+    debugPrintf("--\n\n");
   }
 }
 
 ////////////////////////////////////////////
 // Main
 int main() {
-  int i;//, speed[2]//, ps_offset[NB_DIST_SENS] = {0, 0, 0, 0, 0, 0, 0, 0}, Mode = 1;
-
   /* intialize Webots */
   wb_robot_init();
 
   /* initialization */
   char name[20];
-  for (i = 0; i < NB_LEDS; i++) {
+  for (int i = 0; i < NB_LEDS; i++) {
     sprintf(name, "led%d", i);
     led[i] = wb_robot_get_device(name); /* get a handler to the sensor */
   }
-  for (i = 0; i < NB_DIST_SENS; i++) {
+  for (int i = 0; i < NB_DIST_SENS; i++) {
     sprintf(name, "ps%d", i);
     ps[i] = wb_robot_get_device(name); /* proximity sensors */
     wb_distance_sensor_enable(ps[i], TIME_STEP);
   }
-  for (i = 0; i < NB_GROUND_SENS; i++) {
+  for (int i = 0; i < NB_GROUND_SENS; i++) {
     sprintf(name, "gs%d", i);
     gs[i] = wb_robot_get_device(name); /* ground sensors */
     wb_distance_sensor_enable(gs[i], TIME_STEP);
@@ -419,7 +369,7 @@ int main() {
   printf("Robot has been initialized by Webots.\n");
   fd = create_socket_server(SOCKET_PORT);
   FD_ZERO(&rfds);
-    FD_SET(fd, &rfds);
+  FD_SET(fd, &rfds);
 
   run();
   
@@ -432,6 +382,6 @@ int main() {
   #endif
 
   wb_robot_cleanup();
-  //never returns
+ 
   return 0;
 }
