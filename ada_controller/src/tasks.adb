@@ -116,80 +116,46 @@ package body Tasks is
    end MotorControlTask;
 
    task body MotorControlTask is
-      Received  : EventID;
-      Base      : constant MotorSpeed := 500;   -- straight driving speed
-      Spin      : constant MotorSpeed := 300;   -- turning-in-place speed
+      Received              : EventID;
+      Base                  : constant MotorSpeed :=
+        500;   -- straight driving speed
+      Spin                  : constant MotorSpeed :=
+        300;   -- turning-in-place speed
       Up, Down, Left, Right : Boolean := False;
-      On_Line   : Boolean   := False;
-      Blocked   : Direction := None;
-      Last_Move : Direction := None;
-      Drive     : Direction;
-      L, R      : MotorSpeed;
+      On_Line               : Boolean := False;
+      Blocked               : Direction := None;
+      Last_Move             : Direction := None;
+      Drive                 : Direction;
+      L, R                  : MotorSpeed;
+
+      Next_Release : Time := Clock;
+      Period       : constant Time_Span := Milliseconds (5);
    begin
       loop
-         Event.Wait (Received);
-
-         case Received is
-            when UpPressed     => Up    := True;
-            when UpReleased    => Up    := False;
-            when DownPressed   => Down  := True;
-            when DownReleased  => Down  := False;
-            when LeftPressed   => Left  := True;
-            when LeftReleased  => Left  := False;
-            when RightPressed  => Right := True;
-            when RightReleased => Right := False;
-            when LineDetected  =>
-
-               On_Line := True;
-               if Last_Move = Backward then
-                  Blocked := Backward;
-               else
-                  Blocked := Forward;
-               end if;
-            when LineLost      =>
-               On_Line := False;
-               Blocked := None;
-         end case;
-
-         if Up and not Down then
-            Drive := Forward;
-         elsif Down and not Up then
-            Drive := Backward;
+         if read_distance_sensor < 200 then
+            L := read_light_sensor (LS1);
+            R := read_light_sensor (LS3);
          else
-            Drive := None;
-         end if;
-
-         L := 0;
-         R := 0;
-         if Drive /= None and Drive /= Blocked then
-            if Drive = Forward then
-               L := Base;  R := Base;
-            else
-               L := -Base; R := -Base;
-            end if;
-            if Left and not Right then
-               L := L / 2;
-            elsif Right and not Left then
-               R := R / 2;
-            end if;
-            Last_Move := Drive;
-         elsif Drive = None then
-            --  Turning in place is allowed even on the line: the robot's centre
-            --  does not move, so it cannot cross the line by turning.
-            if Left and not Right then
-               L := -Spin; R := Spin;  Last_Move := Forward;
-            elsif Right and not Left then
-               L := Spin;  R := -Spin; Last_Move := Forward;
-            end if;
+            L := 0;
+            R := 0;
          end if;
 
          set_motor_speed (LeftMotor, L);
          set_motor_speed (RightMotor, R);
 
-         Put_Line (EventID'Image (Received) &
-                   "  on_line=" & Boolean'Image (On_Line) &
-                   "  blocked=" & Direction'Image (Blocked) &
-                   "  L=" & Integer'Image (L) & "  R=" & Integer'Image (R));
+         Put_Line
+           (EventID'Image (Received)
+            & "  on_line="
+            & Boolean'Image (On_Line)
+            & "  blocked="
+            & Direction'Image (Blocked)
+            & "  L="
+            & Integer'Image (L)
+            & "  R="
+            & Integer'Image (R));
+
+         Next_Release := Next_Release + Period;
+         delay until Next_Release;
 
          exit when simulation_stopped;
       end loop;
