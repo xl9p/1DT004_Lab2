@@ -9,27 +9,26 @@ package body Tasks is
    --  Tasks  --
    -------------
    type EventID is
-     (UpPressed,
-      DownPressed,
-      LeftPressed,
-      RightPressed,
-      UpReleased,
-      DownReleased,
-      LeftReleased,
-      RightReleased,
-      LineDetected,   -- LS2 went from white to black
-      LineLost);      -- LS2 went from black back to white
+     (UpPressed, DownPressed, LeftPressed, RightPressed,
+      UpReleased, DownReleased, LeftReleased, RightReleased,
+      LineDetected,
+      LineLost,
+      Stop);
 
-   type Direction is (None, Forward, Backward);
+   type Move is (Stopped, Forward, Backward, Spin_Left, Spin_Right);
+
+   --  The move that exactly undoes a given move
+   Opposite : constant array (Move) of Move :=
+     (Stopped => Stopped, Forward => Backward, Backward => Forward,
+      Spin_Left => Spin_Right, Spin_Right => Spin_Left);
 
    protected Event is
       entry Wait (id : out EventID);
-      procedure Signal (id : in EventID);
+      entry Signal (id : in EventID);
    private
       pragma Priority (System.Priority'Last);
       current_id : EventID;
       signalled  : Boolean := false;
-      -- A fifo ring buffer for events, so we can queue them up?
    end Event;
    protected body Event is
       entry Wait (id : out EventID) when Signalled is
@@ -37,7 +36,8 @@ package body Tasks is
          id := current_id;
          signalled := false;
       end Wait;
-      procedure Signal (id : in EventID) is
+
+      entry Signal (id : in EventID) when not signalled is
       begin
          current_id := id;
          signalled := true;
@@ -50,49 +50,27 @@ package body Tasks is
    task body EventDispatcherTask is
       Next_Release : Time := Clock;
       Period       : constant Time_Span := Milliseconds (10);
-      UpState      : Boolean := False;
-      DownState    : Boolean := False;
-      LeftState    : Boolean := False;
-      RightState   : Boolean := False;
+      --  Events to send when each button goes down / up
+      Pressed      : constant array (ButtonID) of EventID :=
+        (UpPressed, DownPressed, LeftPressed, RightPressed);
+      Released     : constant array (ButtonID) of EventID :=
+        (UpReleased, DownReleased, LeftReleased, RightReleased);
+      Held         : array (ButtonID) of Boolean := (others => False);
       OnLine       : Boolean := False;
       Light        : Integer;
    begin
       loop
-         if button_pressed (UpButton) /= UpState then
-            UpState := not UpState;
-            if UpState then
-               Event.Signal (UpPressed);
-            else
-               Event.Signal (UpReleased);
-            end if;
-         end if;
 
-         if button_pressed (DownButton) /= DownState then
-            DownState := not DownState;
-            if DownState then
-               Event.Signal (DownPressed);
-            else
-               Event.Signal (DownReleased);
+         for B in ButtonID loop
+            if button_pressed (B) /= Held (B) then
+               Held (B) := not Held (B);
+               if Held (B) then
+                  Event.Signal (Pressed (B));
+               else
+                  Event.Signal (Released (B));
+               end if;
             end if;
-         end if;
-
-         if button_pressed (LeftButton) /= LeftState then
-            LeftState := not LeftState;
-            if LeftState then
-               Event.Signal (LeftPressed);
-            else
-               Event.Signal (LeftReleased);
-            end if;
-         end if;
-
-         if button_pressed (RightButton) /= RightState then
-            RightState := not RightState;
-            if RightState then
-               Event.Signal (RightPressed);
-            else
-               Event.Signal (RightReleased);
-            end if;
-         end if;
+         end loop;
 
          Light := read_light_sensor (LS2);
          if Light /= 0 and then (Light < Line_Threshold) /= OnLine then
@@ -109,6 +87,8 @@ package body Tasks is
 
          exit when simulation_stopped;
       end loop;
+
+      Event.Signal (Stop);
    end EventDispatcherTask;
 
    task MotorControlTask is
@@ -117,13 +97,13 @@ package body Tasks is
 
    task body MotorControlTask is
       Received  : EventID;
-      Base      : constant MotorSpeed := 500;   -- straight driving speed
-      Spin      : constant MotorSpeed := 300;   -- turning-in-place speed
+      Base      : constant MotorSpeed := 500;
+      Spin      : constant MotorSpeed := 300;
       Up, Down, Left, Right : Boolean := False;
-      On_Line   : Boolean   := False;
-      Blocked   : Direction := None;
-      Last_Move : Direction := None;
-      Drive     : Direction;
+      On_Line   : Boolean := False;
+      Escape    : Move := Stopped;
+      Last_Move : Move := Stopped;
+      Wanted    : Move;
       L, R      : MotorSpeed;
    begin
       loop
@@ -139,48 +119,45 @@ package body Tasks is
             when RightPressed  => Right := True;
             when RightReleased => Right := False;
             when LineDetected  =>
-
                On_Line := True;
-               if Last_Move = Backward then
-                  Blocked := Backward;
-               else
-                  Blocked := Forward;
-               end if;
-            when LineLost      =>
-               On_Line := False;
-               Blocked := None;
+               Escape  := Opposite (Last_Move);
+            when LineLost      => On_Line := False;
+            when Stop          => exit;
          end case;
 
          if Up and not Down then
-            Drive := Forward;
+            Wanted := Forward;
          elsif Down and not Up then
-            Drive := Backward;
+            Wanted := Backward;
+         elsif Left and not Right then
+            Wanted := Spin_Left;
+         elsif Right and not Left then
+            Wanted := Spin_Right;
          else
-            Drive := None;
+            Wanted := Stopped;
          end if;
 
-         L := 0;
-         R := 0;
-         if Drive /= None and Drive /= Blocked then
-            if Drive = Forward then
-               L := Base;  R := Base;
-            else
-               L := -Base; R := -Base;
-            end if;
-            if Left and not Right then
-               L := L / 2;
-            elsif Right and not Left then
-               R := R / 2;
-            end if;
-            Last_Move := Drive;
-         elsif Drive = None then
-            --  Turning in place is allowed even on the line: the robot's centre
-            --  does not move, so it cannot cross the line by turning.
-            if Left and not Right then
-               L := -Spin; R := Spin;  Last_Move := Forward;
-            elsif Right and not Left then
-               L := Spin;  R := -Spin; Last_Move := Forward;
-            end if;
+         if On_Line and Escape /= Stopped and Wanted /= Escape then
+            Wanted := Stopped;
+         end if;
+
+         case Wanted is
+            when Stopped    => L := 0;      R := 0;
+            when Forward    => L := Base;   R := Base;
+            when Backward   => L := -Base;  R := -Base;
+            when Spin_Left  => L := -Spin;  R := Spin;
+            when Spin_Right => L := Spin;   R := -Spin;
+         end case;
+
+         --  Curve by slowing one wheel (not on the line: back out straight)
+         if (Wanted = Forward or Wanted = Backward)
+           and not On_Line and Left /= Right
+         then
+            if Left then L := L / 2; else R := R / 2; end if;
+         end if;
+
+         if Wanted /= Stopped then
+            Last_Move := Wanted;
          end if;
 
          set_motor_speed (LeftMotor, L);
@@ -188,10 +165,8 @@ package body Tasks is
 
          Put_Line (EventID'Image (Received) &
                    "  on_line=" & Boolean'Image (On_Line) &
-                   "  blocked=" & Direction'Image (Blocked) &
+                   "  move=" & Move'Image (Wanted) &
                    "  L=" & Integer'Image (L) & "  R=" & Integer'Image (R));
-
-         exit when simulation_stopped;
       end loop;
    end MotorControlTask;
 
