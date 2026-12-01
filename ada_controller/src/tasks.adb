@@ -1,5 +1,5 @@
-with Ada.Text_IO;   use Ada.Text_IO;
-with Ada.Real_Time; use Ada.Real_Time;
+with Ada.Text_IO; use Ada.Text_IO;
+with Ada.Strings.Bounded;
 with System;
 
 with Webots_API; use Webots_API;
@@ -8,99 +8,174 @@ package body Tasks is
    -------------
    --  Tasks  --
    -------------
-   type EventID is
-     (UpPressed,
-      DownPressed,
-      LeftPressed,
-      RightPressed,
-      UpReleased,
-      DownReleased,
-      LeftReleased,
-      RightReleased,
-      LineDetected,   -- LS2 went from white to black
-      LineLost);      -- LS2 went from black back to white
 
-   type Direction is (None, Forward, Backward);
-
-   protected Event is
-      entry Wait (id : out EventID);
-      procedure Signal (id : in EventID);
+   --- LOGGING
+   Buffer_Capacity : constant := 256;
+   Msg_Max_Length  : constant := 64;
+   package Msg_Strings is new
+     Ada.Strings.Bounded.Generic_Bounded_Length (Max => Msg_Max_Length);
+   use Msg_Strings;
+   type Buffer_Index is mod Buffer_Capacity;
+   type Msg_Array is array (Buffer_Index) of Bounded_String;
+   protected MsgBuffer is
+      procedure Push (X : Bounded_String);
+      entry Pop (X : out Bounded_String);
    private
-      pragma Priority (System.Priority'Last);
-      current_id : EventID;
-      signalled  : Boolean := false;
-      -- A fifo ring buffer for events, so we can queue them up?
-   end Event;
-   protected body Event is
-      entry Wait (id : out EventID) when Signalled is
+      Msgs         : Msg_Array;
+      Head         : Buffer_Index := 0;
+      Tail         : Buffer_Index := 0;
+      Num_Elements : Natural := 0;
+   end MsgBuffer;
+   protected body MsgBuffer is
+      procedure Push (X : in Bounded_String) is
       begin
-         id := current_id;
-         signalled := false;
-      end Wait;
-      procedure Signal (id : in EventID) is
-      begin
-         current_id := id;
-         signalled := true;
-      end Signal;
-   end Event;
+         if Num_Elements < Msgs'Length then
+            Msgs (Head) := X;
+            Head := Head + 1;
+            Num_Elements := Num_Elements + 1;
+         end if;
+      end Push;
 
-   task EventDispatcherTask is
-      pragma Priority (System.Priority'Last - 5);
-   end EventDispatcherTask;
-   task body EventDispatcherTask is
+      entry Pop (X : out Bounded_String) when Num_Elements > 0 is
+      begin
+         X := Msgs (Tail);
+         Tail := Tail + 1;
+         Num_Elements := Num_Elements - 1;
+      end Pop;
+   end MsgBuffer;
+
+   procedure Log (Msg : in String) is
+   begin
+      MsgBuffer.Push
+        (To_Bounded_String
+           (("Time:"
+             & Duration'Image (To_Duration (Clock - Start_Time))
+             & " "
+             & Msg),
+            Drop => Ada.Strings.Right));
+   end Log;
+
+   task DisplayTask is
+   end DisplayTask;
+   task body DisplayTask is
+      Msg          : Bounded_String;
       Next_Release : Time := Clock;
       Period       : constant Time_Span := Milliseconds (10);
-      UpState      : Boolean := False;
-      DownState    : Boolean := False;
-      LeftState    : Boolean := False;
-      RightState   : Boolean := False;
-      OnLine       : Boolean := False;
-      Light        : Integer;
    begin
       loop
-         if button_pressed (UpButton) /= UpState then
-            UpState := not UpState;
-            if UpState then
-               Event.Signal (UpPressed);
-            else
-               Event.Signal (UpReleased);
-            end if;
-         end if;
+         MsgBuffer.Pop (Msg);
+         Put_Line (To_String (Msg));
 
-         if button_pressed (DownButton) /= DownState then
-            DownState := not DownState;
-            if DownState then
-               Event.Signal (DownPressed);
-            else
-               Event.Signal (DownReleased);
-            end if;
-         end if;
+         Next_Release := Next_Release + Period;
+         delay until Next_Release;
 
-         if button_pressed (LeftButton) /= LeftState then
-            LeftState := not LeftState;
-            if LeftState then
-               Event.Signal (LeftPressed);
-            else
-               Event.Signal (LeftReleased);
-            end if;
-         end if;
+         exit when simulation_stopped;
+      end loop;
+   end DisplayTask;
+   --- LOGGING end
 
-         if button_pressed (RightButton) /= RightState then
-            RightState := not RightState;
-            if RightState then
-               Event.Signal (RightPressed);
-            else
-               Event.Signal (RightReleased);
-            end if;
-         end if;
+   --- Robot control
+   protected MotorsState is
+      procedure SetSpeed (Motor : MotorID; Speed : MotorSpeed);
+      function GetSpeed (Motor : MotorID) return MotorSpeed;
+      procedure ApplyBreak;
+      procedure RemoveBreak;
+   private
+      LMotor_Speed : MotorSpeed := 0;
+      RMotor_Speed : MotorSpeed := 0;
+      Is_Breaking  : Boolean := False;
+   end MotorsState;
+   protected body MotorsState is
+      procedure SetSpeed (Motor : MotorID; Speed : MotorSpeed) is
+      begin
+         if Is_Breaking = False then
+            case Motor is
+               when LeftMotor  =>
+                  LMotor_Speed := Speed;
 
-         Light := read_light_sensor (LS2);
-         if Light /= 0 and then (Light < Line_Threshold) /= OnLine then
-            OnLine := not OnLine;
-            if OnLine then
-               Event.Signal (LineDetected);
+               when RightMotor =>
+                  RMotor_Speed := Speed;
+            end case;
+         end if;
+      end SetSpeed;
+
+      function GetSpeed (Motor : MotorID) return MotorSpeed is
+      begin
+         case Motor is
+            when LeftMotor  =>
+               return LMotor_Speed;
+
+            when RightMotor =>
+               return RMotor_Speed;
+         end case;
+      end GetSpeed;
+
+      procedure ApplyBreak is
+      begin
+         Is_Breaking := True;
+         LMotor_Speed := 0;
+         RMotor_Speed := 0;
+      end ApplyBreak;
+
+      procedure RemoveBreak is
+      begin
+         Is_Breaking := False;
+      end RemoveBreak;
+   end MotorsState;
+
+   task LineFollowingTask is
+      pragma Priority (System.Priority'Last - 2);
+   end LineFollowingTask;
+   task body LineFollowingTask is
+      LGS_Value        : Integer := 900;
+      MGS_Value        : Integer := 900;
+      RGS_Value        : Integer := 900;
+      Tgt_LMotor_Speed : MotorSpeed := 0;
+      Tgt_RMotor_Speed : MotorSpeed := 0;
+      Next_Release     : Time := Clock;
+      Period           : constant Time_Span := Milliseconds (6);
+   begin
+      loop
+         LGS_Value := read_light_sensor (LS1);
+         RGS_Value := read_light_sensor (LS3);
+
+         Tgt_LMotor_Speed := LGS_Value;
+         Tgt_RMotor_Speed := RGS_Value;
+
+         MotorsState.SetSpeed (LeftMotor, LGS_Value);
+         MotorsState.SetSpeed (RightMotor, RGS_Value);
+
+         Next_Release := Next_Release + Period;
+         delay until Next_Release;
+
+         exit when simulation_stopped;
+      end loop;
+   end LineFollowingTask;
+
+   task DistanceTask is
+      pragma Priority (System.Priority'Last - 3);
+   end DistanceTask;
+   task body DistanceTask is
+      Obstacle_Threshold : constant Integer := 100;
+      DS_Value           : Integer := 0;
+      Obstacle_Detected  : Boolean := False;
+      Should_Break       : Boolean := False;
+      Next_Release       : Time := Clock;
+      Period             : constant Time_Span := Milliseconds (5);
+   begin
+      loop
+         DS_Value := read_distance_sensor;
+         Should_Break := DS_Value >= Obstacle_Threshold;
+
+         if Should_Break /= Obstacle_Detected then
+            Obstacle_Detected := Should_Break;
+
+            if Obstacle_Detected then
+               MotorsState.ApplyBreak;
+               Put_Line ("Obstacle detected, applying break!");
             else
-               Event.Signal (LineLost);
+               MotorsState.RemoveBreak;
+               Put_Line ("No obstacle detected, removing break!");
             end if;
          end if;
 
@@ -109,50 +184,29 @@ package body Tasks is
 
          exit when simulation_stopped;
       end loop;
-   end EventDispatcherTask;
+   end DistanceTask;
 
    task MotorControlTask is
       pragma Priority (System.Priority'Last - 4);
    end MotorControlTask;
-
    task body MotorControlTask is
-      Received              : EventID;
-      Base                  : constant MotorSpeed :=
-        500;   -- straight driving speed
-      Spin                  : constant MotorSpeed :=
-        300;   -- turning-in-place speed
-      Up, Down, Left, Right : Boolean := False;
-      On_Line               : Boolean := False;
-      Blocked               : Direction := None;
-      Last_Move             : Direction := None;
-      Drive                 : Direction;
-      L, R                  : MotorSpeed;
-
+      LMotor_Speed : MotorSpeed := 0;
+      RMotor_Speed : MotorSpeed := 0;
       Next_Release : Time := Clock;
-      Period       : constant Time_Span := Milliseconds (5);
+      Period       : constant Time_Span := Milliseconds (4);
    begin
       loop
-         if read_distance_sensor < 200 then
-            L := read_light_sensor (LS1);
-            R := read_light_sensor (LS3);
-         else
-            L := 0;
-            R := 0;
-         end if;
+         LMotor_Speed := MotorsState.GetSpeed (LeftMotor);
+         RMotor_Speed := MotorsState.GetSpeed (RightMotor);
 
-         set_motor_speed (LeftMotor, L);
-         set_motor_speed (RightMotor, R);
+         set_motor_speed (LeftMotor, LMotor_Speed);
+         set_motor_speed (RightMotor, RMotor_Speed);
 
-         Put_Line
-           (EventID'Image (Received)
-            & "  on_line="
-            & Boolean'Image (On_Line)
-            & "  blocked="
-            & Direction'Image (Blocked)
-            & "  L="
-            & Integer'Image (L)
-            & "  R="
-            & Integer'Image (R));
+         Log
+           ("LMotor:"
+            & MotorSpeed'Image (LMotor_Speed)
+            & "; RMotor:"
+            & MotorSpeed'Image (RMotor_Speed));
 
          Next_Release := Next_Release + Period;
          delay until Next_Release;
@@ -160,6 +214,7 @@ package body Tasks is
          exit when simulation_stopped;
       end loop;
    end MotorControlTask;
+   --- Robot control end
 
    procedure Background is
    begin
