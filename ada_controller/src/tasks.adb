@@ -78,6 +78,7 @@ package body Tasks is
    --- LOGGING end
 
    --- Robot control
+   type Motor_Speed_Array is array (MotorID) of MotorSpeed;
    protected MotorsState is
       pragma Priority (System.Priority'Last - 2);
 
@@ -86,40 +87,26 @@ package body Tasks is
       procedure ApplyBreak;
       procedure RemoveBreak;
    private
-      LMotor_Speed : MotorSpeed := 0;
-      RMotor_Speed : MotorSpeed := 0;
-      Is_Breaking  : Boolean := False;
+      Motors      : Motor_Speed_Array := (others => 0);
+      Is_Breaking : Boolean := False;
    end MotorsState;
    protected body MotorsState is
       procedure SetSpeed (Motor : MotorID; Speed : MotorSpeed) is
       begin
-         if Is_Breaking = False then
-            case Motor is
-               when LeftMotor  =>
-                  LMotor_Speed := Speed;
-
-               when RightMotor =>
-                  RMotor_Speed := Speed;
-            end case;
+         if not Is_Breaking then
+            Motors (Motor) := Speed;
          end if;
       end SetSpeed;
 
       function GetSpeed (Motor : MotorID) return MotorSpeed is
       begin
-         case Motor is
-            when LeftMotor  =>
-               return LMotor_Speed;
-
-            when RightMotor =>
-               return RMotor_Speed;
-         end case;
+         return Motors (Motor);
       end GetSpeed;
 
       procedure ApplyBreak is
       begin
          Is_Breaking := True;
-         LMotor_Speed := 0;
-         RMotor_Speed := 0;
+         Motors := (others => 0);
       end ApplyBreak;
 
       procedure RemoveBreak is
