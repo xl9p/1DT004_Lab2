@@ -18,6 +18,8 @@ package body Tasks is
    type Buffer_Index is mod Buffer_Capacity;
    type Msg_Array is array (Buffer_Index) of Bounded_String;
    protected MsgBuffer is
+      pragma Priority (System.Priority'Last - 2);
+
       procedure Push (X : Bounded_String);
       entry Pop (X : out Bounded_String);
    private
@@ -56,6 +58,7 @@ package body Tasks is
    end Log;
 
    task DisplayTask is
+      pragma Priority (System.Priority'Last - 5);
    end DisplayTask;
    task body DisplayTask is
       Msg          : Bounded_String;
@@ -76,6 +79,8 @@ package body Tasks is
 
    --- Robot control
    protected MotorsState is
+      pragma Priority (System.Priority'Last - 2);
+
       procedure SetSpeed (Motor : MotorID; Speed : MotorSpeed);
       function GetSpeed (Motor : MotorID) return MotorSpeed;
       procedure ApplyBreak;
@@ -124,7 +129,7 @@ package body Tasks is
    end MotorsState;
 
    task LineFollowingTask is
-      pragma Priority (System.Priority'Last - 2);
+      pragma Priority (System.Priority'Last - 3);
    end LineFollowingTask;
    task body LineFollowingTask is
       LGS_Value        : Integer := 900;
@@ -142,8 +147,8 @@ package body Tasks is
          Tgt_LMotor_Speed := LGS_Value;
          Tgt_RMotor_Speed := RGS_Value;
 
-         MotorsState.SetSpeed (LeftMotor, LGS_Value);
-         MotorsState.SetSpeed (RightMotor, RGS_Value);
+         MotorsState.SetSpeed (LeftMotor, Tgt_LMotor_Speed);
+         MotorsState.SetSpeed (RightMotor, Tgt_RMotor_Speed);
 
          Next_Release := Next_Release + Period;
          delay until Next_Release;
@@ -153,7 +158,7 @@ package body Tasks is
    end LineFollowingTask;
 
    task DistanceTask is
-      pragma Priority (System.Priority'Last - 3);
+      pragma Priority (System.Priority'Last - 2);
    end DistanceTask;
    task body DistanceTask is
       Obstacle_Threshold : constant Integer := 100;
